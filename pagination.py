@@ -11,6 +11,37 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 
 
+def filter_items(items, filters, *, allowed_filter_fields):
+    """Combine (field, operator, operand) filters with AND."""
+    allowed = set(allowed_filter_fields)
+    records = list(items)
+    for field, op, operand in filters:
+        if field not in allowed or op not in ("eq", "in", "gte", "lte", "contains"):
+            raise ValueError("Unsupported filter field or operator")
+        if op == "in" and not isinstance(operand, (tuple, list)):
+            raise ValueError("in requires an array")
+        if op == "contains" and not isinstance(operand, str):
+            raise ValueError("contains requires text")
+
+        def matches(row):
+            if field not in row:
+                return False
+            value = row[field]
+            if op == "eq":
+                return value == operand
+            if op == "in":
+                return value in operand
+            if op == "contains":
+                return isinstance(value, str) and operand.casefold() in value.casefold()
+            try:
+                return value >= operand if op == "gte" else value <= operand
+            except TypeError:
+                return False
+
+        records = [row for row in records if matches(row)]
+    return records
+
+
 def paginate_and_sort(
     items: Sequence[dict[str, Any]],
     *,
@@ -22,6 +53,8 @@ def paginate_and_sort(
     sort_by: str | None = None,
     sort_dir: str = "asc",
     allowed_sort_fields: Iterable[str] = (),
+    filters=(),
+    allowed_filter_fields=(),
     max_limit: int = MAX_LIMIT,
 ) -> dict[str, Any]:
     """Sort and paginate a list of dict records with strict bounds and allowlisting."""
@@ -45,8 +78,17 @@ def paginate_and_sort(
             raise ValueError("Invalid sort field or direction")
         order.append([field, direction.lower()])
 
+    filters = list(filters)
+    records = filter_items(items, filters, allowed_filter_fields=allowed_filter_fields)
+    # Bind the cursor to the query without embedding filter values in the token.
+    if cursor_secret and filters:
+        query = json.dumps(filters, sort_keys=True).encode()
+        order_context = [order, hmac.digest(cursor_secret, query, "sha256").hex()]
+    else:
+        order_context = order
+
     def encode(offset):
-        body = json.dumps([offset, order], separators=(",", ":")).encode()
+        body = json.dumps([offset, order_context], separators=(",", ":")).encode()
         signature = hmac.digest(cursor_secret, body, "sha256")
         return base64.urlsafe_b64encode(signature + body).decode("ascii")
 
@@ -60,7 +102,7 @@ def paginate_and_sort(
                 if not hmac.compare_digest(signature, hmac.digest(cursor_secret, body, "sha256")):
                     raise ValueError
                 offset, original = json.loads(body)
-                if original != order or encode(offset) != cursor:
+                if original != order_context or encode(offset) != cursor:
                     raise ValueError
                 cursor = offset
             except (TypeError, ValueError) as exc:
@@ -70,7 +112,6 @@ def paginate_and_sort(
     if type(cursor) is not int or cursor < 0:
         raise ValueError("cursor must be a non-negative integer")
 
-    records = list(items)
     # Stable sorts from least to most significant allow mixed directions.
     for field, direction in reversed(order):
         records.sort(

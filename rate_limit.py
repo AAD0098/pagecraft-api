@@ -5,6 +5,19 @@ import threading
 import time
 
 
+def rate_headers(limit, remaining, reset_seconds, *, rejected=False):
+    """Reset is the number of whole seconds to wait, rounded up."""
+    reset = str(max(0, math.ceil(reset_seconds)))
+    headers = [
+        ("X-RateLimit-Limit", str(limit)),
+        ("X-RateLimit-Remaining", str(max(0, remaining))),
+        ("X-RateLimit-Reset", reset),
+    ]
+    if rejected:
+        headers.append(("Retry-After", reset))
+    return headers
+
+
 class RateLimit:
     def __init__(
         self,
@@ -38,9 +51,17 @@ class RateLimit:
                 expires, count = now + self.window, 0
             if count < self.limit:
                 self.clients[client] = (expires, count + 1)
-        if count >= self.limit:
-            start_response(
-                "429 Too Many Requests", [("Retry-After", str(math.ceil(expires - now)))]
-            )
+        rejected = count >= self.limit
+        headers = rate_headers(self.limit, self.limit - count - 1, expires - now, rejected=rejected)
+        if rejected:
+            start_response("429 Too Many Requests", headers)
             return [b"Too Many Requests"]
-        return self.app(env, start_response)
+
+        def respond(status, original, exc_info=None):
+            names = {k.lower() for k, _ in headers}
+            merged = [(k, v) for k, v in original if k.lower() not in names] + headers
+            if exc_info is None:
+                return start_response(status, merged)
+            return start_response(status, merged, exc_info)
+
+        return self.app(env, respond)
