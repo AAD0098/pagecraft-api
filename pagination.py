@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import re
 import hmac
 import json
 from typing import Any, Iterable, Sequence
@@ -56,6 +58,8 @@ def paginate_and_sort(
     filters=(),
     allowed_filter_fields=(),
     max_limit: int = MAX_LIMIT,
+    fields: Sequence[str] | None = None,
+    allowed_fields: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Sort and paginate a list of dict records with strict bounds and allowlisting."""
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
@@ -118,8 +122,19 @@ def paginate_and_sort(
             key=lambda r: (r.get(field) is None, r.get(field)), reverse=direction == "desc"
         )
 
+    if fields is not None:
+        if isinstance(fields, str) or any(not isinstance(key, str) for key in fields):
+            raise ValueError("fields must be a sequence of field names")
+        known = set(allowed_fields) if allowed_fields is not None else {
+            key for record in records for key in record
+        }
+        if (allowed_fields is not None or records) and not set(fields) <= known:
+            raise ValueError("Unknown projection field")
+
     total = len(records)
     page = records[cursor : cursor + limit]
+    if fields is not None:
+        page = [{key: row[key] for key in fields if key in row} for row in page]
     next_index = cursor + len(page)
     has_more = next_index < total
 
@@ -135,3 +150,24 @@ def paginate_and_sort(
             "has_more": has_more,
         },
     }
+
+def canonical_page(page):
+    """Use these bytes for the response body when issuing a strong ETag."""
+    return json.dumps(page, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def page_etag(page, *, weak=True):
+    digest = hashlib.sha256(canonical_page(page)).hexdigest()
+    return ('W/' if weak else '') + '"' + digest + '"'
+
+
+def if_none_match(header, etag):
+    """For GET/HEAD, return True when a current representation qualifies for 304."""
+    if not header or not etag:
+        return False
+    if header.strip() == "*":
+        return True
+    # Commas can appear inside quoted opaque tags.
+    matches = re.fullmatch(r'\s*(?:W/)?"[^"]*"(?:\s*,\s*(?:W/)?"[^"]*")*\s*', header)
+    return bool(matches) and etag.removeprefix("W/") in re.findall(r'"[^"]*"', header)
