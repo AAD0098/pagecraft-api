@@ -1,4 +1,4 @@
-"""Process-local WSGI fixed-window rate limiter."""
+"""Process-local WSGI rate limiters."""
 
 import math
 import threading
@@ -41,18 +41,7 @@ class RateLimit:
         if not self.enabled:
             return self.app(env, start_response)
         client = self.key(env)
-        with self.lock:
-            now = self.clock()
-            if now >= self.cleanup_at:
-                self.clients = {k: v for k, v in self.clients.items() if v[0] > now}
-                self.cleanup_at = now + self.window
-            expires, count = self.clients.get(client, (now + self.window, 0))
-            if now >= expires:
-                expires, count = now + self.window, 0
-            if count < self.limit:
-                self.clients[client] = (expires, count + 1)
-        rejected = count >= self.limit
-        headers = rate_headers(self.limit, self.limit - count - 1, expires - now, rejected=rejected)
+        rejected, headers = self._consume(client)
         if rejected:
             start_response("429 Too Many Requests", headers)
             return [b"Too Many Requests"]
@@ -65,3 +54,61 @@ class RateLimit:
             return start_response(status, merged, exc_info)
 
         return self.app(env, respond)
+
+    def _consume(self, client):
+        with self.lock:
+            now = self.clock()
+            if now >= self.cleanup_at:
+                self.clients = {k: v for k, v in self.clients.items() if v[0] > now}
+                self.cleanup_at = now + self.window
+            expires, count = self.clients.get(client, (now + self.window, 0))
+            if now >= expires:
+                expires, count = now + self.window, 0
+            if count < self.limit:
+                self.clients[client] = (expires, count + 1)
+        rejected = count >= self.limit
+        headers = rate_headers(self.limit, self.limit - count - 1, expires - now, rejected=rejected)
+        return rejected, headers
+
+
+class TokenBucket(RateLimit):
+    """Per-client burst capacity with continuous refill in tokens per second."""
+
+    def __init__(
+        self,
+        app,
+        *,
+        capacity,
+        refill_rate,
+        enabled=True,
+        clock=time.monotonic,
+        key=lambda env: env["REMOTE_ADDR"],
+    ):
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("capacity must be a positive integer")
+        if (type(refill_rate) not in (int, float)
+                or not math.isfinite(refill_rate) or refill_rate <= 0):
+            raise ValueError("refill_rate must be finite and positive")
+        # An idle bucket is safe to discard after a complete refill.
+        super().__init__(app, limit=capacity, window=capacity / refill_rate,
+                         enabled=enabled, clock=clock, key=key)
+        self.refill_rate = refill_rate
+
+    def _consume(self, client):
+        with self.lock:
+            now = self.clock()
+            if now >= self.cleanup_at:
+                self.clients = {
+                    k: v for k, v in self.clients.items() if now - v[0] < self.window
+                }
+                self.cleanup_at = now + self.window
+            last, balance = self.clients.get(client, (now, self.limit))
+            tokens = min(self.limit, balance + (now - last) * self.refill_rate)
+            rejected = tokens < 1
+            if not rejected:
+                tokens -= 1
+                self.clients[client] = (now, tokens)
+
+        # A denied request needs only one token, not a completely full bucket.
+        wait = ((1 if rejected else self.limit) - tokens) / self.refill_rate
+        return rejected, rate_headers(self.limit, int(tokens), wait, rejected=rejected)
